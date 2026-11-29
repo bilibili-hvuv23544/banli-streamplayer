@@ -17,7 +17,7 @@ import urllib.parse
 #default的No-Cover.webp现在会缓存在浏览器了，缓存时间为一天
 
 CONFIG_FILE = 'config.txt'
-MUSIC_DIR = 'my-music'  
+MUSIC_DIR = 'my-music'
 
 def resolve_music_path(path):
     path = path.strip()
@@ -283,10 +283,26 @@ class MusicStreamingHandler(SimpleHTTPRequestHandler):
         print(f'[扫描] 扫描完成，共找到 {len(audio_files)} 个音频文件')
         return audio_files
 
-        def do_GET(self):
+    def do_GET(self):
         try:
             parsed_path = urllib.parse.urlparse(self.path)
             path = parsed_path.path
+            
+            if path == '/' or path == '/index.html' or path == '/music-player.html':
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.end_headers()
+                self.wfile.write(HTML_PAGE.encode('utf-8'))
+                return
+            
+            if path == '/api/list':
+                files = self.scan_directory(MUSIC_DIR)
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps(files).encode('utf-8'))
+                return
+
             
             if path.startswith('/default/'):
                 file_path = os.path.join(os.getcwd(), path.lstrip('/'))
