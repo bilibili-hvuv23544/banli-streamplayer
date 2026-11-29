@@ -5,19 +5,20 @@ import re
 import json
 import urllib.parse
 
-#有一小段用了AI写的代码，2026年11月25日在学校机房写的代码，实在是没时间了，叫豆包帮我写了一小点，然后我改进了
+#有一小段用了AI写的代码，2026年11月23日在人工智能课写的代码，实在是没时间了，叫豆包帮我写了一小点，然后我改进了
 #config.txt格式是这样的:
-#music_dir=/storage/emulated/0/Music/my-music
+#music_dir=/storage/emulated/0/Music
 #不要写相对路径
 #你个扎啤
-#此为板栗播放器v2，更新内容:
-#读取外部文件config.txt从而配置音乐目录，你要使用绝对目录，而并非相对目录
+#此为板栗网页播放器v2，更新内容:
+#读取外部文件config.txt从而配置音乐/视频目录，你要使用绝对目录，而并非相对目录
 #将原本的HTTPServer这种的单阻塞，换为了ThreadingHTTPServer，仅支持3.7以上的版本了
+#断开连接时不会出现Broken pipe和Connection Reset by peer了
+#default的No-Cover.webp现在会缓存在浏览器了，缓存时间为一天
 
 CONFIG_FILE = 'config.txt'
 MUSIC_DIR = 'my-music'  
 
-#本段为人工智能写的代码，人工改进
 def resolve_music_path(path):
     path = path.strip()
     if re.match(r'^[a-zA-Z]:[/\\\\]', path):
@@ -55,8 +56,6 @@ def load_config():
 load_config()
 print(f'[配置] 最终音乐目录: {MUSIC_DIR}')
 
-#下面全是人写的了
-
 HTML_PAGE = f'''<!DOCTYPE html>
 <html>
 <head>
@@ -85,34 +84,61 @@ const debugDiv = document.getElementById('debug');
 
 const audioExts = ['.mp3', '.flac', '.ogg', '.wav'];
 let debugInfo = [];
+let currentAbortController = null;
 
 function showDefault() {{
   coverBox.innerHTML = '<img src="/default/No-Cover.webp" style="max-width:300px;">';
 }}
 
 function playFile(path) {{
+  // 中断旧请求
+  if (currentAbortController) {{
+    currentAbortController.abort();
+    currentAbortController = null;
+  }}
+  
+  // 清除音频源
+  player.pause();
+  player.removeAttribute('src');
+  player.load();
+  
   const fileName = decodeURIComponent(path.substring(path.lastIndexOf('/') + 1));
   nameBox.textContent = fileName;
-  player.src = path;
-  player.load();
-  player.play().catch(err => console.warn('播放请求被服务器抛弃，变成滚木了:', err));
-
-  fetch(path)
-    .then(r => r.blob())
-    .then(blob => parseBlob(blob))
-    .then(meta => {{
-      const pic = meta.common.picture && meta.common.picture[0];
-      if (pic) {{
-        const url = URL.createObjectURL(new Blob([pic.data], {{ type: pic.format }}));
-        coverBox.innerHTML = '<img src="' + url + '" style="max-width:300px;">';
-      }} else {{
-        showDefault();
+  
+  // 创建新的 AbortController
+  currentAbortController = new AbortController();
+  
+  // 先做一次fetch触发服务器响应，然后设置音频源
+  fetch(path, {{ signal: currentAbortController.signal }})
+    .then(response => {{
+      if (response.ok) {{
+        player.src = path;
+        player.load();
+        player.play().catch(err => console.warn('播放请求被服务器抛弃，变成滚木了:', err));
+        
+        // 获取封面
+        response.clone().blob()
+          .then(blob => parseBlob(blob))
+          .then(meta => {{
+            const pic = meta.common.picture && meta.common.picture[0];
+            if (pic) {{
+              const url = URL.createObjectURL(new Blob([pic.data], {{ type: pic.format }}));
+              coverBox.innerHTML = '<img src="' + url + '" style="max-width:300px;">';
+            }} else {{
+              showDefault();
+            }}
+          }})
+          .catch(() => showDefault());
       }}
     }})
-    .catch(() => showDefault());
+    .catch(err => {{
+      if (err.name !== 'AbortError') {{
+        console.warn('加载失败:', err);
+        showDefault();
+      }}
+    }});
 }}
 
-// 通过API获取文件列表
 async function loadFileList() {{
   try {{
     const response = await fetch('/api/list');
@@ -212,7 +238,6 @@ class MusicStreamingHandler(SimpleHTTPRequestHandler):
             print(f'[扫描] 目录不存在！')
             return audio_files
         
-        # 列出顶层目录内容看看
         try:
             top_entries = os.listdir(dir_path)
             print(f'[扫描] 顶层目录内容 ({len(top_entries)} 项):')
@@ -258,115 +283,121 @@ class MusicStreamingHandler(SimpleHTTPRequestHandler):
         print(f'[扫描] 扫描完成，共找到 {len(audio_files)} 个音频文件')
         return audio_files
 
-    def do_GET(self):
-        parsed_path = urllib.parse.urlparse(self.path)
-        path = parsed_path.path
-        
-        if path == '/favicon.ico':
-            self.send_response(302)
-            self.send_header('Location', '/default/favicon.webp')
-            self.end_headers()
-            return
-        
-        if path == '/api/list':
-            print(f'[API] 收到文件列表请求')
-            if os.path.exists(MUSIC_DIR):
-                files = self.scan_directory(MUSIC_DIR)
-                print(f'[API] 返回 {len(files)} 个文件')
-            else:
-                print(f'[API] 音乐目录不存在: {MUSIC_DIR}')
-                files = []
+        def do_GET(self):
+        try:
+            parsed_path = urllib.parse.urlparse(self.path)
+            path = parsed_path.path
             
-            self.send_response(200)
-            self.send_header('Content-Type', 'application/json; charset=utf-8')
-            self.end_headers()
-            self.wfile.write(json.dumps(files, ensure_ascii=False).encode('utf-8'))
-            return
-        
-        if path == '/' or path == '/index.html' or path == '/music-player.html':
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.end_headers()
-            self.wfile.write(HTML_PAGE.encode('utf-8'))
-            return
-        
-        file_path = self.translate_path(self.path)
-        range_header = self.headers.get('Range')
-        
-        if os.path.isdir(file_path):
-            super().do_GET()
-            return
-        
-        if os.path.isfile(file_path) and range_header:
-            try:
-                file_size = os.path.getsize(file_path)
-                
-                range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
-                if not range_match:
+            if path.startswith('/default/'):
+                file_path = os.path.join(os.getcwd(), path.lstrip('/'))
+                if os.path.isfile(file_path):
                     self.send_response(200)
                     self.send_header('Content-Type', self.guess_type(file_path))
-                    self.send_header('Content-Length', str(file_size))
+                    self.send_header('Content-Length', str(os.path.getsize(file_path)))
+                    self.send_header('Cache-Control', 'public, max-age=86400')
+                    self.send_header('Pragma', 'cache')
+                    self.send_header('Expires', 'Thu, 01 Dec 2026 16:00:00 GMT')
+                    self.send_header('Accept-Ranges', 'bytes')
                     self.end_headers()
                     with open(file_path, 'rb') as f:
                         self.copyfile(f, self.wfile)
                     return
-                
-                start = int(range_match.group(1))
-                end_str = range_match.group(2)
-                
-                if end_str:
-                    end = min(int(end_str), file_size - 1)
                 else:
-                    end = min(file_size - 1, 3145728)
-                
-                if start >= file_size or end >= file_size or start > end:
-                    self.send_response(416)
-                    self.send_header('Content-Range', f'bytes */{file_size}')
-                    self.end_headers()
+                    self.send_error(404)
                     return
-                
-                content_length = end - start + 1
-                
-                self.send_response(206)
-                self.send_header('Content-Type', self.guess_type(file_path))
-                self.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
-                self.send_header('Content-Length', str(content_length))
+            
+            if path == '/favicon.ico':
+                self.send_response(302)
+                self.send_header('Location', '/default/favicon.ico')
                 self.end_headers()
-                
-                with open(file_path, 'rb') as f:
-                    f.seek(start)
-                    remaining = content_length
-                    while remaining > 0:
-                        try:
-                            chunk_size = min(102400, remaining)
-                            data = f.read(chunk_size)
-                            if not data:
-                                break
-                            self.wfile.write(data)
-                            remaining -= len(data)
-                        except (BrokenPipeError, ConnectionResetError):
-                            break
                 return
-                
-            except Exception as e:
-                print(f'处理Range请求出错: {e}')
-                self.send_error(500, f'Server Error: {str(e)}')
+            
+            file_path = self.translate_path(self.path)
+            range_header = self.headers.get('Range')
+            
+            if os.path.isdir(file_path):
+                try:
+                    super().do_GET()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
                 return
-        
-        if os.path.isfile(file_path):
-            self.send_response(200)
-            self.send_header('Content-Type', self.guess_type(file_path))
-            self.send_header('Content-Length', str(os.path.getsize(file_path)))
-            self.end_headers()
-            with open(file_path, 'rb') as f:
-                self.copyfile(f, self.wfile)
-            return
-        
-        super().do_GET()
+            
+            if os.path.isfile(file_path) and range_header:
+                try:
+                    file_size = os.path.getsize(file_path)
+                    
+                    range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
+                    if not range_match:
+                        self.send_response(200)
+                        self.send_header('Content-Type', self.guess_type(file_path))
+                        self.send_header('Content-Length', str(file_size))
+                        self.end_headers()
+                        with open(file_path, 'rb') as f:
+                            self.copyfile(f, self.wfile)
+                        return
+                    
+                    start = int(range_match.group(1))
+                    end_str = range_match.group(2)
+                    
+                    if end_str:
+                        end = min(int(end_str), file_size - 1)
+                    else:
+                        end = min(file_size - 1, 3145728)
+                    
+                    if start >= file_size or end >= file_size or start > end:
+                        self.send_response(416)
+                        self.send_header('Content-Range', f'bytes */{file_size}')
+                        self.end_headers()
+                        return
+                    
+                    content_length = end - start + 1
+                    
+                    self.send_response(206)
+                    self.send_header('Content-Type', self.guess_type(file_path))
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
+                    self.send_header('Content-Length', str(content_length))
+                    self.end_headers()
+                    
+                    with open(file_path, 'rb') as f:
+                        f.seek(start)
+                        remaining = content_length
+                        while remaining > 0:
+                            try:
+                                chunk_size = min(102400, remaining)
+                                data = f.read(chunk_size)
+                                if not data:
+                                    break
+                                self.wfile.write(data)
+                                remaining -= len(data)
+                            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                                return
+                    return
+                    
+                except Exception as e:
+                    print(f'处理Range请求出错: {e}')
+                    self.send_error(500, f'Server Error: {str(e)}')
+                    return
+            
+            if os.path.isfile(file_path):
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', self.guess_type(file_path))
+                    self.send_header('Content-Length', str(os.path.getsize(file_path)))
+                    self.end_headers()
+                    with open(file_path, 'rb') as f:
+                        self.copyfile(f, self.wfile)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass
+                return
+            
+            try:
+                super().do_GET()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
 if __name__ == '__main__':
-    from http.server import HTTPServer
-    
     port = 55556
     
     server = ThreadingHTTPServer(('0.0.0.0', port), MusicStreamingHandler)
