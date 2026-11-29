@@ -4,9 +4,6 @@ import os
 import re
 import urllib.parse
 
-CONFIG_FILE = 'config-video.txt'
-VIDEO_DIR = 'VIDEO'
-
 #有一小段用了AI写的代码，2026年11月23日在人工智能课写的代码，实在是没时间了，叫豆包帮我写了一小点，然后我改进了
 #config-video.txt格式是这样的:
 #video_dir=/storage/emulated/0/VIDEO
@@ -15,11 +12,15 @@ VIDEO_DIR = 'VIDEO'
 #此为板栗网页播放器v2，更新内容:
 #读取外部文件config.txt从而配置音乐/视频目录，你要使用绝对目录，而并非相对目录
 #将原本的HTTPServer这种的单阻塞，换为了ThreadingHTTPServer，仅支持3.7以上的版本了
+#几乎不会出现Broken Pipe和Connection Reset By Peer了
 
-#这段豆包写的
+CONFIG_FILE = 'config-video.txt'
+VIDEO_DIR = 'VIDEO'
+
+#这段豆包写的，我人工优化了
+
 def resolve_video_path(path):
     path = path.strip()
-    
     if re.match(r'^[a-zA-Z]:[/\\\\]', path):
         return os.path.normpath(path)
     elif path.startswith('/'):
@@ -54,7 +55,8 @@ def load_config():
 
 load_config()
 print(f'[配置] 最终视频目录: {VIDEO_DIR}')
-#下面人写的
+
+#下面是人写的了
 
 HTML_PAGE = f'''<!DOCTYPE html>
 <html>
@@ -83,13 +85,35 @@ const videoDir = baseDir + 'VIDEO/';
 const videoExts = ['.mp4', '.webm', '.mov', '.avi', '.mkv', '.flv', '.wmv'];
 let allVideoFiles = [];
 let debugInfo = [];
+let currentAbortController = null;
 
 function playFile(path) {{
+  if (currentAbortController) {{
+    currentAbortController.abort();
+    currentAbortController = null;
+  }}
+  
+  player.removeAttribute('src');
+  player.load();
+  
   const fileName = decodeURIComponent(path.substring(path.lastIndexOf('/') + 1));
   nameBox.textContent = fileName;
-  player.src = path;
-  player.load();
-  player.play().catch(err => console.warn('播放请求被服务器抛弃，变成滚木了:', err));
+  
+  currentAbortController = new AbortController();
+  
+  fetch(path, {{ signal: currentAbortController.signal }})
+    .then(response => {{
+      if (response.ok) {{
+        player.src = path;
+        player.load();
+        player.play().catch(err => console.warn('播放请求被服务器抛弃，变成滚木了:', err));
+      }}
+    }})
+    .catch(err => {{
+      if (err.name !== 'AbortError') {{
+        console.warn('加载失败:', err);
+      }}
+    }});
 }}
 
 async function scanDirectory(dirPath) {{
@@ -193,49 +217,68 @@ class StreamingHandler(SimpleHTTPRequestHandler):
         
         return os.path.join(os.getcwd(), path.lstrip('/'))
 
+    def safe_write(self, data):
+        try:
+            self.wfile.write(data)
+            return len(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            raise
+
     def do_GET(self):
-        if self.path == '/' or self.path == '/index.html':
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.end_headers()
-            self.wfile.write(HTML_PAGE.encode('utf-8'))
-            return
-        
-        range_header = self.headers.get('Range')
-        file_path = self.translate_path(self.path)
-        
-        if os.path.isfile(file_path) and range_header:
-            range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
-            if range_match:
-                start = int(range_match.group(1))
-                end_str = range_match.group(2)
-                
-                file_size = os.path.getsize(file_path)
-                
-                if end_str:
-                    end = min(int(end_str), file_size - 1)
-                else:
-                    end = file_size - 1
-                
-                self.send_response(206)
-                self.send_header('Content-Type', self.guess_type(file_path))
-                self.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
-                self.send_header('Content-Length', str(end - start + 1))
+        try:
+            if self.path == '/' or self.path == '/index.html':
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
                 self.end_headers()
-                
-                with open(file_path, 'rb') as f:
-                    f.seek(start)
-                    remaining = end - start + 1
-                    while remaining > 0:
-                        chunk_size = min(8192, remaining)
-                        data = f.read(chunk_size)
-                        if not data:
-                            break
-                        self.wfile.write(data)
-                        remaining -= len(data)
+                self.wfile.write(HTML_PAGE.encode('utf-8'))
                 return
-        
-        super().do_GET()
+            
+            range_header = self.headers.get('Range')
+            file_path = self.translate_path(self.path)
+            
+            if os.path.isfile(file_path) and range_header:
+                range_match = re.match(r'bytes=(\d+)-(\d*)', range_header)
+                if range_match:
+                    start = int(range_match.group(1))
+                    end_str = range_match.group(2)
+                    
+                    file_size = os.path.getsize(file_path)
+                    
+                    if end_str:
+                        end = min(int(end_str), file_size - 1)
+                    else:
+                        end = file_size - 1
+                    
+                    self.send_response(206)
+                    self.send_header('Content-Type', self.guess_type(file_path))
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{file_size}')
+                    self.send_header('Content-Length', str(end - start + 1))
+                    self.end_headers()
+                    
+                    try:
+                        with open(file_path, 'rb') as f:
+                            f.seek(start)
+                            remaining = end - start + 1
+                            while remaining > 0:
+                                try:
+                                    chunk_size = min(8192, remaining)
+                                    data = f.read(chunk_size)
+                                    if not data:
+                                        break
+                                    self.wfile.write(data)
+                                    remaining -= len(data)
+                                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                                    return
+                    except Exception as e:
+                        pass
+                    return
+            
+            try:
+                super().do_GET()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
 
 if __name__ == '__main__':
     port = 11452
