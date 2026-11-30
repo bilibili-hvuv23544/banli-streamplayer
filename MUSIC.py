@@ -15,6 +15,7 @@ import urllib.parse
 #将原本的HTTPServer这种的单阻塞，换为了ThreadingHTTPServer，仅支持3.7以上的版本了
 #断开连接时不会出现Broken pipe和Connection Reset by peer了
 #default的No-Cover.webp现在会缓存在浏览器了，缓存时间为一天
+#Range请求不会固定只获取3MB了，会把文件大小除以30，然后根据每个分片的大小来获取。最小分片128KB，最大为文件大小
 
 CONFIG_FILE = 'config.txt'
 MUSIC_DIR = 'my-music'
@@ -302,7 +303,6 @@ class MusicStreamingHandler(SimpleHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(json.dumps(files).encode('utf-8'))
                 return
-
             
             if path.startswith('/default/'):
                 file_path = os.path.join(os.getcwd(), path.lstrip('/'))
@@ -355,10 +355,12 @@ class MusicStreamingHandler(SimpleHTTPRequestHandler):
                     start = int(range_match.group(1))
                     end_str = range_match.group(2)
                     
+                    chunk_size = max(131072, file_size // 30)
+                    
                     if end_str:
                         end = min(int(end_str), file_size - 1)
                     else:
-                        end = min(file_size - 1, 3145728)
+                        end = min(start + chunk_size - 1, file_size - 1)
                     
                     if start >= file_size or end >= file_size or start > end:
                         self.send_response(416)
@@ -379,8 +381,8 @@ class MusicStreamingHandler(SimpleHTTPRequestHandler):
                         remaining = content_length
                         while remaining > 0:
                             try:
-                                chunk_size = min(102400, remaining)
-                                data = f.read(chunk_size)
+                                read_size = min(102400, remaining)
+                                data = f.read(read_size)
                                 if not data:
                                     break
                                 self.wfile.write(data)
